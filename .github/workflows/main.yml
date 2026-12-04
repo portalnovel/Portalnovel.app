@@ -1,1 +1,171 @@
+name: Gerar AAB (Google Play)
 
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KS_FILE: /tmp/app/portalnovel-upload.jks
+      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Conferir as secrets da assinatura
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Faltam secrets. Rode antes o workflow 'Criar chave de assinatura' e cadastre as 4 secrets."
+            exit 1
+          fi
+          mkdir -p /tmp/app
+          echo "$KS_B64" | base64 -d > "$KS_FILE"
+
+      - name: Instalar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Criar o projeto Android (Capacitor 8, target API 36)
+        run: |
+          mkdir -p /tmp/app/www
+          cd /tmp/app
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor/push-notifications@8 @capacitor/app@8 @supabase/supabase-js@2.45.4
+          # ---- Empacota o site DENTRO do app: depois do build, mudanças no site NÃO mudam o app ----
+          cd "$GITHUB_WORKSPACE"
+          cp -r assets index.html legacy-1020-final.js equipe.js leitura-extra.js lia-ui.js push-app.js *.svg /tmp/app/www/
+          [ -d imagem-capitulos ] && cp -r imagem-capitulos /tmp/app/www/ || true
+          mkdir -p /tmp/app/www/vendor
+          cp /tmp/app/node_modules/@supabase/supabase-js/dist/umd/supabase.js /tmp/app/www/vendor/supabase.js
+          cd /tmp/app/www
+          # Supabase local (o app abre até sem internet) e links/redirecionamentos sempre apontando para o site real
+          sed -i 's#https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js#/vendor/supabase.js#' index.html
+          sed -i 's#window\.location\.origin#"https://portalnovel.com.br"#g; s#location\.origin#"https://portalnovel.com.br"#g' index.html legacy-1020-final.js equipe.js
+          grep -q '/vendor/supabase.js' index.html || { echo "::error::Nao troquei o Supabase por versao local"; exit 1; }
+          if grep -q 'location.origin' index.html legacy-1020-final.js equipe.js; then echo "::error::Sobrou location.origin"; exit 1; fi
+          cd /tmp/app
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "br.com.portalnovel.app",
+            "appName": "Portal Novel",
+            "webDir": "www",
+            "backgroundColor": "#111111",
+            "server": { "androidScheme": "https" }
+          }
+          JSON
+          npx cap add android
+          grep -n "targetSdkVersion" android/variables.gradle
+
+      - name: Ligar o Firebase (push)
+        env:
+          GS_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GS_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          DEST=/tmp/app/android/app/google-services.json
+          if [ -n "$GS_JSON" ]; then
+            printf '%s' "$GS_JSON" > "$DEST"
+          elif [ -n "$GS_B64" ]; then
+            echo "$GS_B64" | base64 -d > "$DEST"
+          fi
+          if [ -s "$DEST" ]; then
+            python3 - "$DEST" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          pk = [c["client_info"]["android_client_info"]["package_name"] for c in d.get("client", [])]
+          if "br.com.portalnovel.app" not in pk:
+              print("::error::O google-services.json e do pacote " + str(pk) + ", mas o app e br.com.portalnovel.app. Cadastre o app Android com esse nome no Firebase.")
+              sys.exit(1)
+          print("google-services.json OK, projeto:", d["project_info"]["project_id"])
+          PY
+            mkdir -p /tmp/app/android/app/src/main/assets/public
+            echo ok > /tmp/app/android/app/src/main/assets/public/push-ativo.txt
+          else
+            rm -f "$DEST"
+            echo "::warning::Sem a secret GOOGLE_SERVICES_JSON: o app compila, mas sem push."
+          fi
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n</manifest>#' /tmp/app/android/app/src/main/AndroidManifest.xml
+          grep -c POST_NOTIFICATIONS /tmp/app/android/app/src/main/AndroidManifest.xml
+
+      - name: Versão do app (sobe sozinha a cada build)
+        run: |
+          cd /tmp/app/android/app
+          N=${{ github.run_number }}
+          sed -i -E "s/versionCode *=? *[0-9]+/versionCode $N/; s/versionName *=? *\"[^\"]*\"/versionName \"1.0.$N\"/" build.gradle
+          grep -nE "versionCode|versionName" build.gradle
+          grep -q "versionCode $N" build.gradle || { echo "::error::Nao consegui ajustar o versionCode"; exit 1; }
+
+      - name: Ligar a assinatura de release
+        run: |
+          cat >> /tmp/app/android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("KS_FILE"))
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias System.getenv("KS_ALIAS")
+                      keyPassword System.getenv("KEY_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          GRADLE
+
+      - name: Gerar o ícone do app e a tela de abertura
+        run: |
+          # Um único arquivo de origem (icon-512.png) vira o ícone adaptativo do Android:
+          # o emblema fica na zona segura, então coroa e pena não são cortadas pela máscara.
+          SRC="$GITHUB_WORKSPACE/icon-512.png"
+          NAVY='#0A1228'
+          RES=/tmp/app/android/app/src/main/res
+          test -f "$SRC" || { echo "::error::icon-512.png nao encontrado"; exit 1; }
+          rm -rf "$RES"/mipmap-anydpi-v26 "$RES"/mipmap-*/ic_launcher*.png
+          mkdir -p "$RES/mipmap-anydpi-v26" "$RES/values"
+          for par in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
+            IFS=: read -r D L F <<< "$par"
+            mkdir -p "$RES/mipmap-$D"
+            convert "$SRC" -resize ${L}x${L} "$RES/mipmap-$D/ic_launcher.png"
+            convert "$SRC" -resize ${L}x${L} -alpha set \( -size ${L}x${L} xc:none -fill white -draw "circle $((L/2)),$((L/2)) $((L/2)),0" \) -compose DstIn -composite "$RES/mipmap-$D/ic_launcher_round.png"
+            convert -size ${F}x${F} xc:"$NAVY" \( "$SRC" -resize $((F*75/100))x$((F*75/100)) \) -gravity center -composite "$RES/mipmap-$D/ic_launcher_foreground.png"
+          done
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0A1228</color>\n</resources>\n' > "$RES/values/ic_launcher_background.xml"
+          for N in ic_launcher ic_launcher_round; do
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n' > "$RES/mipmap-anydpi-v26/$N.xml"
+          done
+          # Tela de abertura: fundo azul-marinho liso (no lugar da imagem padrão do Capacitor)
+          find "$RES" -name 'splash*.png' | while read -r f; do
+            convert -size "$(identify -format '%wx%h' "$f")" xc:"$NAVY" "$f" || echo "::warning::Nao troquei $f"
+          done
+          test -f "$RES/mipmap-xxxhdpi/ic_launcher_foreground.png"
+
+      - name: Compilar o AAB
+        run: |
+          cd /tmp/app/android
+          chmod +x gradlew
+          ./gradlew bundleRelease --no-daemon
+          cp app/build/outputs/bundle/release/app-release.aab "$GITHUB_WORKSPACE/PortalNovel.aab"
+
+      - name: Guardar o AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: Portal-Novel-AAB
+          path: PortalNovel.aab
