@@ -9,25 +9,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      KS_FILE: /tmp/app/portalnovel-upload.jks
-      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - name: Baixar o repositório
         uses: actions/checkout@v4
-
-      - name: Conferir as secrets da assinatura
-        env:
-          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ] || [ -z "$KEY_PASS" ]; then
-            echo "::error::Faltam secrets. Rode antes o workflow 'Criar chave de assinatura' e cadastre as 4 secrets."
-            exit 1
-          fi
-          mkdir -p /tmp/app
-          echo "$KS_B64" | base64 -d > "$KS_FILE"
 
       - name: Instalar Node 22
         uses: actions/setup-node@v4
@@ -39,6 +23,37 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Conferir e testar a chave de assinatura
+        env:
+          RAW_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RAW_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RAW_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RAW_KEYPASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          limpa() { printf '%s' "$1" | tr -d '[:space:]'; }   # tira espaços e quebras de linha colados por engano
+          B64=$(limpa "$RAW_B64"); PASS=$(limpa "$RAW_PASS"); ALIAS=$(limpa "$RAW_ALIAS"); KEYPASS=$(limpa "$RAW_KEYPASS")
+          if [ -z "$B64" ] || [ -z "$PASS" ] || [ -z "$ALIAS" ] || [ -z "$KEYPASS" ]; then
+            echo "::error::Faltam secrets. Cadastre as 4: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+          echo "::add-mask::$PASS"
+          echo "::add-mask::$KEYPASS"
+          mkdir -p /tmp/app
+          KS=/tmp/app/portalnovel-upload.jks
+          echo "$B64" | base64 -d > "$KS" || { echo "::error::ANDROID_KEYSTORE_BASE64 nao e um base64 valido (texto cortado ou incompleto)."; exit 1; }
+          if ! keytool -list -keystore "$KS" -storetype PKCS12 -storepass "$PASS" -alias "$ALIAS" > /tmp/ks.txt 2>&1; then
+            if grep -qi "password was incorrect" /tmp/ks.txt; then
+              echo "::error::A senha NAO confere com a keystore (ou o texto da ANDROID_KEYSTORE_BASE64 esta incompleto). As 4 secrets precisam vir da MESMA execucao de 'Criar chave de assinatura'."
+            elif grep -qi "does not exist" /tmp/ks.txt; then
+              echo "::error::O alias '$ALIAS' nao existe na keystore. ANDROID_KEY_ALIAS deve ser portalnovel."
+            else
+              echo "::error::Nao foi possivel abrir a keystore. Detalhe abaixo."; cat /tmp/ks.txt
+            fi
+            exit 1
+          fi
+          echo "Keystore OK (alias $ALIAS, $(wc -c < "$KS") bytes)"
+          { echo "KS_FILE=$KS"; echo "KS_PASS=$PASS"; echo "KS_ALIAS=$ALIAS"; echo "KEY_PASS=$KEYPASS"; } >> "$GITHUB_ENV"
 
       - name: Criar o projeto Android (Capacitor 8, target API 36)
         run: |
@@ -178,4 +193,3 @@ jobs:
         with:
           name: Portal-Novel-AAB
           path: PortalNovel.aab
-          
