@@ -1,0 +1,129 @@
+name: Gerar AAB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CHAVE_SENHA: ${{ secrets.CHAVE_SENHA }}
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Conferir a senha da chave
+        run: |
+          if [ -z "$CHAVE_SENHA" ] || [ ${#CHAVE_SENHA} -lt 16 ]; then
+            echo "::error::Crie o segredo CHAVE_SENHA no GitHub (Settings > Secrets and variables > Actions) com uma senha de pelo menos 16 caracteres."
+            exit 1
+          fi
+
+      - name: Instalar Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # A chave de assinatura é criada só na primeira vez e fica guardada CRIPTOGRAFADA
+      # no repositório (assinatura/chave.jks.enc). Só quem tem a senha CHAVE_SENHA consegue abrir.
+      - name: Criar a chave de assinatura (só na primeira vez)
+        run: |
+          if [ ! -f assinatura/chave.jks.enc ]; then
+            mkdir -p assinatura
+            keytool -genkeypair -v -keystore /tmp/chave.jks -alias portalnovel \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$CHAVE_SENHA" -keypass "$CHAVE_SENHA" \
+              -dname "CN=Portal Novel, O=Portal Novel, C=BR"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHAVE_SENHA \
+              -in /tmp/chave.jks -out assinatura/chave.jks.enc
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add assinatura/chave.jks.enc
+            git commit -m "Guardar chave de assinatura criptografada"
+            git push
+          fi
+
+      - name: Abrir a chave de assinatura
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CHAVE_SENHA \
+            -in assinatura/chave.jks.enc -out /tmp/chave.jks
+          keytool -list -keystore /tmp/chave.jks -storepass "$CHAVE_SENHA" > /dev/null
+
+      - name: Criar o projeto Android que abre o site
+        run: |
+          mkdir -p /tmp/app/www
+          cd /tmp/app
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 @capacitor/app@8 @capacitor/browser@8
+          echo '<!doctype html><html><body></body></html>' > www/index.html
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "br.com.portalnovel.app",
+            "appName": "Portal Novel",
+            "webDir": "www",
+            "server": {
+              "url": "https://portalnovel.com.br",
+              "allowNavigation": ["portalnovel.com.br", "*.portalnovel.com.br"]
+            }
+          }
+          EOF
+          npx cap add android
+
+      - name: Permitir que o login do Google volte para o app
+        run: |
+          cd /tmp/app/android/app/src/main
+          sed -i 's#</activity>#<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="br.com.portalnovel.app" /></intent-filter></activity>#' AndroidManifest.xml
+          grep -q 'android:scheme="br.com.portalnovel.app"' AndroidManifest.xml
+
+      - name: Numerar a versão (a Google Play exige número crescente)
+        run: |
+          cd /tmp/app/android/app
+          sed -i -E "s/versionCode [0-9]+/versionCode ${{ github.run_number }}/" build.gradle
+          grep -n "versionCode" build.gradle
+
+      - name: Colocar o ícone do app
+        run: |
+          cd /tmp/app/android/app/src/main/res
+          rm -rf mipmap-anydpi-v26
+          for par in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${par%%:*}
+            s=${par##*:}
+            mkdir -p mipmap-$d
+            for nome in ic_launcher ic_launcher_round ic_launcher_foreground; do
+              convert "$GITHUB_WORKSPACE/icon-512.png" -resize ${s}x${s} mipmap-$d/$nome.png || cp "$GITHUB_WORKSPACE/icon-512.png" mipmap-$d/$nome.png
+            done
+          done
+
+      - name: Compilar o AAB e um APK de teste
+        run: |
+          cd /tmp/app/android
+          chmod +x gradlew
+          ./gradlew bundleRelease assembleDebug --no-daemon
+          cp app/build/outputs/bundle/release/app-release.aab "$GITHUB_WORKSPACE/PortalNovel.aab"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/PortalNovel-teste.apk"
+
+      - name: Assinar o AAB
+        run: |
+          jarsigner -keystore /tmp/chave.jks \
+            -storepass "$CHAVE_SENHA" -keypass "$CHAVE_SENHA" \
+            -sigalg SHA256withRSA -digestalg SHA-256 \
+            "$GITHUB_WORKSPACE/PortalNovel.aab" portalnovel
+          jarsigner -verify "$GITHUB_WORKSPACE/PortalNovel.aab"
+
+      - name: Publicar em Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: aab-${{ github.run_number }}
+          name: AAB Portal Novel #${{ github.run_number }}
+          files: |
+            PortalNovel.aab
+            PortalNovel-teste.apk
