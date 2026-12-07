@@ -1,0 +1,92 @@
+name: Ver o certificado da chave de upload (SHA-1 e PEM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      esperado:
+        description: "SHA-1 que a Play exige (deixe como esta)"
+        default: "A3:57:23:C0:33:07:B3:A0:E0:EF:78:EF:5C:55:71:8C:87:EB:AA:CD"
+        required: false
+      restaurar:
+        description: "OPCIONAL: codigo (commit) da versao antiga da keystore a restaurar. Deixe vazio para so listar."
+        default: ""
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  certificado:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o repositório com todo o histórico
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Listar as chaves do histórico e mostrar o SHA-1
+        env:
+          RAW_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ESPERADO: ${{ inputs.esperado }}
+          RESTAURAR: ${{ inputs.restaurar }}
+        run: |
+          PASS=$(printf '%s' "$RAW_PASS" | tr -d '[:space:]')
+          KS=keystore/portalnovel-upload.jks
+          [ -n "$PASS" ] || { echo "::error::Falta a secret ANDROID_KEYSTORE_PASSWORD."; exit 1; }
+          echo "::add-mask::$PASS"
+          ESP=$(printf '%s' "$ESPERADO" | tr -d '[:space:]' | tr 'a-f' 'A-F')
+
+          sha_de() {   # $1 = arquivo .jks ; imprime o SHA-1 ou nada (se a senha nao abrir)
+            keytool -list -v -keystore "$1" -storetype PKCS12 -storepass "$PASS" -alias portalnovel 2>/dev/null | grep -m1 'SHA1:' | sed -E 's/^.*SHA1:[[:space:]]*//' | tr -d '[:space:]'
+          }
+
+          echo "===== A Play exige o SHA-1: $ESP ====="
+          echo
+          echo "===== Chave ATUAL no repositorio ====="
+          if [ -f "$KS" ]; then
+            ATUAL=$(sha_de "$KS"); echo "SHA-1: ${ATUAL:-NAO abre com a senha da secret}"
+            [ "$ATUAL" = "$ESP" ] && echo ">>> A chave atual JA e a que a Play exige."
+          else echo "(nao existe keystore/portalnovel-upload.jks no momento)"; fi
+          echo
+          echo "===== Versoes anteriores da keystore (historico do repositorio) ====="
+          ACHOU=""
+          for c in $(git log --format=%H -- "$KS"); do
+            git show "$c:$KS" > /tmp/hist.jks 2>/dev/null || continue
+            info=$(git log -1 --format='%h  %ad  %s' --date=format:'%d/%m %H:%M' "$c")
+            S=$(sha_de /tmp/hist.jks)
+            if [ -z "$S" ]; then echo "$info  ->  NAO abre com a senha atual (outra senha)"; 
+            elif [ "$S" = "$ESP" ]; then echo "$info  ->  $S   <<< ESTA E A CHAVE QUE A PLAY EXIGE (codigo $(git log -1 --format=%h "$c"))"; ACHOU="$c";
+            else echo "$info  ->  $S"; fi
+          done
+          [ -n "$ACHOU" ] || echo "(nenhuma versao do historico tem o SHA-1 exigido, com a senha atual)"
+
+          if [ -n "$RESTAURAR" ]; then
+            echo; echo "===== RESTAURAR a versao $RESTAURAR ====="
+            FULL=$(git rev-parse --verify "$RESTAURAR^{commit}" 2>/dev/null) || { echo "::error::Codigo '$RESTAURAR' nao encontrado."; exit 1; }
+            git show "$FULL:$KS" > /tmp/restaurar.jks || { echo "::error::Essa versao nao tem a keystore."; exit 1; }
+            S=$(sha_de /tmp/restaurar.jks)
+            [ -n "$S" ] || { echo "::error::Essa versao NAO abre com a senha da secret. Ponha na secret ANDROID_KEYSTORE_PASSWORD a senha dessa versao e rode de novo."; exit 1; }
+            [ "$S" = "$ESP" ] || { echo "::error::O SHA-1 dessa versao ($S) nao e o que a Play exige. Nada foi alterado."; exit 1; }
+            mkdir -p keystore && cp /tmp/restaurar.jks "$KS"
+            git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
+            git add "$KS"
+            if git diff --cached --quiet; then echo "A keystore atual ja e essa versao. Nada a fazer."; else
+              git commit -m "Restaura a keystore de upload registrada na Play (SHA-1 $S)"; git push origin HEAD; echo "Keystore restaurada. Agora rode 'Gerar AAB'."; fi
+          fi
+
+      - name: Gerar o PEM da chave atual
+        run: |
+          [ -f keystore/portalnovel-upload.jks ] || exit 0
+          PASS=$(printf '%s' "$RAW_PASS" | tr -d '[:space:]')
+          mkdir -p saida
+          keytool -export -rfc -keystore keystore/portalnovel-upload.jks -storetype PKCS12 -storepass "$PASS" -alias portalnovel -file saida/upload_certificate.pem 2>/dev/null || exit 0
+        env:
+          RAW_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+
+      - name: Guardar o PEM por 7 dias
+        uses: actions/upload-artifact@v4
+        if: hashFiles('saida/upload_certificate.pem') != ''
+        with:
+          name: certificado-upload
+          path: saida/upload_certificate.pem
+          retention-days: 7
