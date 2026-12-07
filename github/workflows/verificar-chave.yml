@@ -1,1 +1,58 @@
+name: Verificar chave de assinatura
 
+# Só confere: mostra a impressão digital da chave guardada nos segredos e compara com a que
+# a Google Play espera. Não mostra senha nenhuma e não gera nada.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Instalar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Comparar a chave com a da Google Play
+        env:
+          RAW_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          RAW_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RAW_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          ESPERADO="A3:57:23:C0:33:07:B3:A0:E0:EF:78:EF:5C:55:71:8C:87:EB:AA:CD"
+          limpa() { printf '%s' "$1" | tr -d '[:space:]'; }
+          B64=$(limpa "$RAW_B64"); PASS=$(limpa "$RAW_PASS"); ALIAS=$(limpa "$RAW_ALIAS")
+          if [ -z "$B64" ] || [ -z "$PASS" ] || [ -z "$ALIAS" ]; then
+            echo "::error::Faltam segredos: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD ou ANDROID_KEY_ALIAS."
+            exit 1
+          fi
+          echo "::add-mask::$PASS"
+          printf '%s' "$B64" | base64 -d > /tmp/chave.jks || { echo "::error::ANDROID_KEYSTORE_BASE64 nao e um base64 valido."; exit 1; }
+          if ! keytool -list -v -keystore /tmp/chave.jks -storetype PKCS12 -storepass "$PASS" -alias "$ALIAS" > /tmp/ks.txt 2>&1; then
+            echo "::error::Nao consegui abrir a chave (senha ou apelido nao conferem, ou o texto da chave esta incompleto)."
+            exit 1
+          fi
+          ATUAL=$(grep -m1 'SHA1:' /tmp/ks.txt | sed 's/.*SHA1: *//' | tr -d '[:space:]')
+          {
+            echo "### Verificação da chave de assinatura"
+            echo ""
+            echo "- Chave guardada nos segredos: \`$ATUAL\`"
+            echo "- Chave que a Google Play espera: \`$ESPERADO\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Chave guardada nos segredos: $ATUAL"
+          echo "Chave que a Google Play espera: $ESPERADO"
+          if [ "$ATUAL" = "$ESPERADO" ]; then
+            echo "**RESULTADO: BATE.** Pode rodar o Gerar AAB." >> "$GITHUB_STEP_SUMMARY"
+            echo "RESULTADO: BATE. Pode rodar o Gerar AAB."
+          else
+            echo "**RESULTADO: NÃO BATE.** O AAB sairia com a chave errada." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::RESULTADO: NAO BATE. A chave dos segredos nao e a que a Google Play espera."
+            exit 1
+          fi
